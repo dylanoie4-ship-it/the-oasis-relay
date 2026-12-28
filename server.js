@@ -77,7 +77,7 @@ const server = http.createServer((req, res) => {
     let totalPlayers = 0;
     for (const r of rooms.values()) totalPlayers += r.clients.size;
     res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ok: true, service: "the-oasis-relay", rooms: rooms.size, players: totalPlayers }));
+    res.end(JSON.stringify({ ok: true, service: "the-oasis-relay", voice: true, rooms: rooms.size, players: totalPlayers }));
     return;
   }
   if (req.url === "/rooms") {
@@ -271,6 +271,31 @@ wss.on("connection", (ws) => {
           dx: Number(msg.dx) || 0,
           dy: Number(msg.dy) || 0,
           dz: Number(msg.dz) || 0
+        }, client.playerId);
+        break;
+      }
+
+
+      case "voice": {
+        if (!client.roomId) return;
+        const room = rooms.get(client.roomId);
+        if (!room) return;
+        if (typeof msg.data !== "string" || msg.data.length === 0 || msg.data.length > 16384) return;
+        const rawCodec = sanitizeStr(msg.codec || "opus", 16).toLowerCase();
+        const codec = (rawCodec === "pcm16" || rawCodec === "opus") ? rawCodec : "opus";
+        const sampleRate = clamp(msg.sampleRate ?? 16000, 8000, 48000);
+        const channels = clamp(msg.channels ?? 1, 1, 2);
+        const seq = clamp(msg.seq ?? 0, 0, 2147483647);
+        broadcast(room, {
+          type: "peer_voice",
+          playerId: client.playerId,
+          username: client.username,
+          world: client.world,
+          codec,
+          sampleRate,
+          channels,
+          seq,
+          data: msg.data
         }, client.playerId);
         break;
       }

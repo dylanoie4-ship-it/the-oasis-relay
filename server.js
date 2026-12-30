@@ -2,6 +2,8 @@
 const http = require("http");
 const crypto = require("crypto");
 const { WebSocketServer } = require("ws");
+const { initStore, handleMapsRequest } = require("./maps_api");
+initStore();
 
 const PORT = parseInt(process.env.PORT || "10000", 10);
 const rooms = new Map(); // roomId -> { roomId, hostId, hostName, world, maxPlayers, createdAt, clients: Map<playerId, client> }
@@ -71,13 +73,14 @@ function leaveCurrentRoom(client) {
   }
 }
 
-const server = http.createServer((req, res) => {
+const server = http.createServer(async (req, res) => {
+  if (await handleMapsRequest(req, res)) return;
   res.setHeader("Access-Control-Allow-Origin", "*");
   if (req.url === "/healthz" || req.url === "/") {
     let totalPlayers = 0;
     for (const r of rooms.values()) totalPlayers += r.clients.size;
     res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ok: true, service: "the-oasis-relay", voice: true, rooms: rooms.size, players: totalPlayers }));
+    res.end(JSON.stringify({ ok: true, service: "the-oasis-relay", voice: true, aiMapsApi: true, rooms: rooms.size, players: totalPlayers }));
     return;
   }
   if (req.url === "/rooms") {

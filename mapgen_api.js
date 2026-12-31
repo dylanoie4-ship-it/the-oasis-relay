@@ -256,51 +256,82 @@ function normalizePlan(raw, fallbackTitle) {
   return { title, biome, terrain, water, timeOfDay, weather, gameMode, treeDensity, vehicles, objects };
 }
 
+function getConfiguredProviders() {
+  const providers = [];
+  if (process.env.LLM_API_URL && process.env.LLM_API_KEY) {
+    providers.push({ name: "custom", url: process.env.LLM_API_URL, key: process.env.LLM_API_KEY, model: process.env.LLM_MODEL || "gpt-4o-mini" });
+  }
+  if (process.env.OPENAI_API_KEY) {
+    providers.push({ name: "openai", url: "https://api.openai.com/v1/chat/completions", key: process.env.OPENAI_API_KEY, model: process.env.LLM_MODEL || "gpt-4o-mini" });
+  }
+  if (process.env.XAI_API_KEY) {
+    providers.push({ name: "xai", url: "https://api.x.ai/v1/chat/completions", key: process.env.XAI_API_KEY, model: process.env.LLM_MODEL || "grok-3-mini" });
+  }
+  if (process.env.GROQ_API_KEY) {
+    providers.push({ name: "groq", url: "https://api.groq.com/openai/v1/chat/completions", key: process.env.GROQ_API_KEY, model: process.env.LLM_MODEL || "llama-3.3-70b-versatile" });
+  }
+  if (process.env.OPENROUTER_API_KEY) {
+    providers.push({ name: "openrouter", url: "https://openrouter.ai/api/v1/chat/completions", key: process.env.OPENROUTER_API_KEY, model: process.env.LLM_MODEL || "openai/gpt-4o-mini" });
+  }
+  if (process.env.GITHUB_MODELS_TOKEN) {
+    providers.push({ name: "github-models", url: "https://models.inference.ai.azure.com/chat/completions", key: process.env.GITHUB_MODELS_TOKEN, model: process.env.LLM_MODEL || "gpt-4o-mini" });
+  }
+  // Free public OpenAI-compatible fallback
+  providers.push({ name: "pollinations", url: "https://text.pollinations.ai/openai", key: "", model: "openai" });
+  return providers;
+}
+
 async function callLlmForMap(prompt, optionalTitle) {
-  const apiKey = process.env.OPENAI_API_KEY || process.env.LLM_API_KEY || "";
-  const apiUrl = process.env.LLM_API_URL || (apiKey
-    ? "https://api.openai.com/v1/chat/completions"
-    : "https://text.pollinations.ai/openai");
-  const model = process.env.LLM_MODEL || (apiKey ? "gpt-4o-mini" : "openai");
-
-  const headers = { "Content-Type": "application/json" };
-  if (apiKey) headers["Authorization"] = `Bearer ${apiKey}`;
-
   const userMsg = optionalTitle
     ? `Map title hint: "${optionalTitle}". Build this VR world: ${prompt}`
     : `Build this VR world: ${prompt}`;
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 16000);
-  try {
-    const resp = await fetch(apiUrl, {
-      method: "POST",
-      headers,
-      signal: controller.signal,
-      body: JSON.stringify({
-        model,
-        temperature: 0.7,
-        max_tokens: 2200,
-        response_format: { type: "json_object" },
-        messages: [
-          { role: "system", content: SYSTEM_PROMPT },
-          { role: "user", content: userMsg }
-        ]
-      })
-    });
-    if (!resp.ok) {
-      const errTxt = await resp.text().catch(() => "");
-      throw new Error(`llm_http_${resp.status}: ${errTxt.slice(0, 160)}`);
+  const providers = getConfiguredProviders();
+  let lastErr = null;
+  for (const prov of providers) {
+    const headers = { "Content-Type": "application/json" };
+    if (prov.key) headers["Authorization"] = `Bearer ${prov.key}`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 11000);
+    try {
+      const resp = await fetch(prov.url, {
+        method: "POST",
+        headers,
+        signal: controller.signal,
+        body: JSON.stringify({
+          model: prov.model,
+          temperature: 0.7,
+          max_tokens: 2200,
+          response_format: { type: "json_object" },
+          messages: [
+            { role: "system", content: SYSTEM_PROMPT },
+            { role: "user", content: userMsg }
+          ]
+        })
+      });
+      if (!resp.ok) {
+        const errTxt = await resp.text().catch(() => "");
+        throw new Error(`${prov.name}_http_${resp.status}: ${errTxt.slice(0, 140)}`);
+      }
+      const data = await resp.json();
+      const content = data?.choices?.[0]?.message?.content || "";
+      const parsed = extractJsonObject(content);
+      const plan = normalizePlan(parsed, optionalTitle);
+      if (!plan) throw new Error(`${prov.name}_invalid_plan_json`);
+      return { plan, model: data?.model || prov.model, source: "ai" };
+    } catch (e) {
+      lastErr = e;
+      console.error("[mapgen] provider failed:", prov.name, e.message);
+    } finally {
+      clearTimeout(timer);
     }
-    const data = await resp.json();
-    const content = data?.choices?.[0]?.message?.content || "";
-    const parsed = extractJsonObject(content);
-    const plan = normalizePlan(parsed, optionalTitle);
-    if (!plan) throw new Error("llm_invalid_plan_json");
-    return { plan, model: data?.model || model };
-  } finally {
-    clearTimeout(timer);
   }
+  // Never fail the player if free public LLMs hit shared IP quota: use rich compositional planner
+  const fallbackPlan = buildSmartComposerPlan(prompt, optionalTitle);
+  if (fallbackPlan) {
+    return { plan: fallbackPlan, model: "oasis-smart-composer-v1", source: "smart_composer", llmWarning: lastErr?.message || "" };
+  }
+  throw lastErr || new Error("ai_unavailable");
 }
 
 async function handleMapGenRequest(req, res) {
@@ -356,8 +387,8 @@ async function handleMapGenRequest(req, res) {
   }
 
   try {
-    const { plan, model } = await callLlmForMap(prompt, title);
-    sendJson(res, 200, { ok: true, source: "ai", model, plan });
+    const { plan, model, source } = await callLlmForMap(prompt, title);
+    sendJson(res, 200, { ok: true, source: source || "ai", model, plan });
   } catch (e) {
     console.error("[mapgen] LLM error:", e.message);
     sendJson(res, 502, { ok: false, error: "ai_unavailable", message: "AI generator temporarily unavailable; use offline fallback." });
@@ -365,4 +396,148 @@ async function handleMapGenRequest(req, res) {
   return true;
 }
 
-module.exports = { handleMapGenRequest, callLlmForMap, normalizePlan };
+
+function buildSmartComposerPlan(prompt, optionalTitle) {
+  const p = String(prompt || "").toLowerCase();
+  const has = (...words) => words.some((w) => p.includes(w));
+
+  let biome = "grass", terrain = "hills", water = "none", timeOfDay = "day", weather = "clear", gameMode = "explore", treeDensity = 0.35;
+  if (has("space", "moon", "mars", "planet", "galaxy", "alien", "sci-fi", "scifi", "station", "astronaut")) {
+    biome = "space"; terrain = "flat"; timeOfDay = "night"; treeDensity = 0.0;
+  } else if (has("desert", "egypt", "pyramid", "sphinx", "sahara", "dune", "cactus", "western", "cowboy")) {
+    biome = "desert"; terrain = "hills"; treeDensity = 0.05;
+  } else if (has("snow", "ice", "arctic", "winter", "glacier", "igloo", "santa", "christmas", "blizzard")) {
+    biome = "snow"; terrain = "mountains"; weather = "snow"; treeDensity = 0.35;
+  } else if (has("lava", "volcano", "hell", "magma", "inferno", "fire", "nether")) {
+    biome = "lava"; terrain = "mountains"; water = "lava_sea"; timeOfDay = "sunset"; treeDensity = 0.0;
+  } else if (has("island", "beach", "tropical", "pirate", "ocean", "resort", "tropical", "hawaii", "palm")) {
+    biome = "island"; terrain = "hills"; water = "ocean"; treeDensity = 0.45;
+  } else if (has("city", "cyberpunk", "downtown", "tokyo", "new york", "neon", "street", "urban", "airport")) {
+    biome = "city"; terrain = "flat"; treeDensity = 0.1;
+  } else if (has("forest", "woods", "jungle", "camp", "cabin", "nature", "pine")) {
+    biome = "forest"; terrain = "hills"; treeDensity = 0.75;
+  }
+
+  if (has("night", "midnight", "dark", "cyberpunk", "neon", "spooky", "haunted")) timeOfDay = "night";
+  else if (has("sunset", "dusk", "evening", "golden")) timeOfDay = "sunset";
+  if (has("rain", "storm", "wet")) weather = "rain";
+  else if (has("fog", "mist", "spooky", "haunted")) weather = "fog";
+  if (has("lake", "pond", "oasis")) water = "lake";
+  else if (has("river", "waterfall")) water = "river";
+  if (has("obby", "parkour", "jump", "obstacle")) gameMode = "obby";
+  else if (has("race", "track", "speed", "racing", "drift")) gameMode = "race";
+  else if (has("pvp", "battle", "arena", "war", "fight", "shoot")) gameMode = "pvp";
+
+  const vehicles = [];
+  if (has("car", "city", "race", "street", "buggy", "drift", "drive")) vehicles.push({ kind: has("race", "sport", "fast") ? "racecar" : "car", color: "#E52521", count: 2 });
+  if (has("truck", "farm", "monster", "desert")) vehicles.push({ kind: "truck", color: "#D97706", count: 1 });
+  if (has("plane", "airport", "runway", "hangar", "fly", "jet")) vehicles.push({ kind: has("jet", "fighter") ? "jet" : "plane", color: "#E2E8F0", count: 1 });
+  if (has("helicopter", "heli", "chopper")) vehicles.push({ kind: "helicopter", color: "#1D4ED8", count: 1 });
+  if (has("boat", "pirate", "island", "ocean", "lake", "yacht")) vehicles.push({ kind: "boat", color: "#F8FAFC", count: 1 });
+  if (has("space", "spaceship", "ufo", "rocket", "alien", "mars", "moon")) vehicles.push({ kind: "spaceship", color: "#38BDF8", count: 1 });
+
+  const objects = [];
+  const add = (type, x, y, z, yaw, sx, sy, sz, color, material, count = 1) => {
+    objects.push({ type, x, y, z, yaw, sx, sy, sz, color, material, count });
+  };
+
+  if (has("pyramid", "egypt", "sphinx")) {
+    add("pyramid", 20, 12, 0, 0, 2.2, 2.2, 2.2, "#D4B475", "sand");
+    add("pyramid", -22, 18, 0, 15, 1.5, 1.5, 1.5, "#C9A566", "sand");
+    add("temple", 0, 22, 0, 180, 1.3, 1.3, 1.3, "#E0C088", "sand");
+    add("pond", 12, -12, 0, 0, 1.4, 1.4, 1.0, "#1E90FF", "water");
+    add("tree_palm", 16, -15, 0, 0, 1.1, 1.1, 1.2, "#2E8B57", "grass", 4);
+    add("pillar", -8, 12, 0, 0, 1.0, 1.0, 1.2, "#D8BC84", "sand", 4);
+    add("statue", 0, 12, 0, 180, 1.5, 1.5, 1.5, "#D4AF37", "gold");
+    add("torch", 6, 10, 0, 0, 1.0, 1.0, 1.0, "#FF7A18", "neon", 4);
+  } else if (has("cyberpunk", "neon", "futuristic", "city", "downtown", "tokyo")) {
+    add("skyscraper", 18, 16, 0, 0, 1.3, 1.3, 1.8, "#1E293B", "glass", 3);
+    add("skyscraper", -18, 16, 0, 90, 1.2, 1.2, 1.5, "#0F172A", "concrete", 3);
+    add("tower", 0, 28, 0, 0, 1.4, 1.4, 2.0, "#334155", "metal");
+    add("neon_ring", 0, 14, 2, 0, 1.6, 1.6, 1.6, "#00F5FF", "neon");
+    add("neon_ring", 0, 22, 4, 0, 1.8, 1.8, 1.8, "#FF2BD6", "neon");
+    add("street_light", 9, -8, 0, 0, 1.0, 1.0, 1.0, "#38BDF8", "neon", 5);
+    add("car_prop", -10, -10, 0, 35, 1.0, 1.0, 1.0, "#EC4899", "metal", 3);
+    add("shop", 14, -14, 0, 270, 1.1, 1.1, 1.1, "#475569", "scifi", 2);
+    add("portal_ring", -14, -16, 0, 45, 1.3, 1.3, 1.3, "#A855F7", "neon");
+  } else if (has("space", "moon", "mars", "station", "rocket", "alien")) {
+    add("dome", 16, 14, 0, 0, 1.5, 1.5, 1.4, "#94A3B8", "scifi", 2);
+    add("rocket", -16, 16, 0, 0, 1.5, 1.5, 1.6, "#F8FAFC", "metal");
+    add("spaceship_pad", -16, 16, 0, 0, 1.6, 1.6, 1.0, "#38BDF8", "scifi");
+    add("spaceship_pad", 14, -14, 0, 0, 1.4, 1.4, 1.0, "#22D3EE", "scifi");
+    add("crystal_light", -12, -14, 0, 0, 1.3, 1.3, 1.6, "#C084FC", "neon", 5);
+    add("portal_ring", 0, 22, 1, 0, 1.8, 1.8, 1.8, "#22D3EE", "neon");
+    add("boulder", 24, -6, 0, 0, 1.5, 1.5, 1.2, "#64748B", "stone", 5);
+    add("beacon", 10, 8, 0, 0, 1.0, 1.0, 1.2, "#38BDF8", "neon", 4);
+  } else if (has("stadium", "soccer", "football", "arena", "sport")) {
+    add("stadium", 0, 18, 0, 0, 1.6, 1.6, 1.3, "#CBD5E1", "concrete");
+    add("goal_post", 0, 6, 0, 0, 1.1, 1.1, 1.1, "#FFFFFF", "metal");
+    add("goal_post", 0, 30, 0, 180, 1.1, 1.1, 1.1, "#FFFFFF", "metal");
+    add("bench", -12, 18, 0, 90, 1.2, 1.2, 1.2, "#B45309", "wood", 4);
+    add("street_light", 16, 10, 0, 0, 1.3, 1.3, 1.6, "#FEF08A", "neon", 4);
+    add("flag", 12, 6, 0, 0, 1.1, 1.1, 1.2, "#EF4444", "fabric", 4);
+  } else if (has("castle", "medieval", "kingdom", "knight", "dragon", "fantasy")) {
+    add("castle", 0, 22, 0, 180, 1.6, 1.6, 1.6, "#9CA3AF", "stone");
+    add("house", -18, 6, 0, 45, 1.0, 1.0, 1.0, "#D6C3A5", "wood", 4);
+    add("windmill", 20, -10, 0, 210, 1.2, 1.2, 1.2, "#E5D3B3", "wood");
+    add("fountain", 0, 9, 0, 0, 1.1, 1.1, 1.1, "#CBD5E1", "marble");
+    add("bridge", 16, 12, 0, 30, 1.2, 1.2, 1.2, "#8B7355", "stone");
+    add("torch", -6, 14, 0, 0, 1.0, 1.0, 1.0, "#F97316", "neon", 4);
+    add("tree_oak", -22, -14, 0, 0, 1.2, 1.2, 1.2, "#2E7D32", "grass", 5);
+  } else if (has("airport", "hangar", "runway", "airplane", "plane")) {
+    add("hangar", -18, 12, 0, 90, 1.5, 1.5, 1.4, "#94A3B8", "metal", 2);
+    add("tower", 18, 18, 0, 0, 1.2, 1.2, 1.4, "#E2E8F0", "concrete");
+    add("plane_prop", 12, -10, 0, 45, 1.2, 1.2, 1.2, "#F8FAFC", "metal", 2);
+    add("beacon", 8, 22, 0, 0, 1.0, 1.0, 1.2, "#EF4444", "neon", 4);
+    add("crate", -12, -10, 0, 0, 1.2, 1.2, 1.2, "#A16207", "wood", 4);
+  } else if (has("pagoda", "japan", "samurai", "ninja", "cherry", "temple")) {
+    add("pagoda", 0, 20, 0, 180, 1.5, 1.5, 1.5, "#B91C1C", "wood");
+    add("arch", 0, 9, 0, 0, 1.3, 1.3, 1.3, "#DC2626", "wood");
+    add("pond", 14, 12, 0, 0, 1.3, 1.3, 1.0, "#38BDF8", "water");
+    add("bridge", 14, 12, 0, 45, 1.0, 1.0, 1.0, "#991B1B", "wood");
+    add("tree_oak", -16, 12, 0, 0, 1.2, 1.2, 1.2, "#F472B6", "grass", 5);
+    add("lamp_post", -7, 10, 0, 0, 0.9, 0.9, 0.9, "#FDE68A", "neon", 4);
+  } else if (has("snow", "arctic", "igloo", "winter", "christmas")) {
+    add("igloo", 12, 12, 0, 220, 1.2, 1.2, 1.2, "#F1F5F9", "snow", 3);
+    add("cabin", -14, 14, 0, 45, 1.2, 1.2, 1.2, "#8B5A2B", "wood", 3);
+    add("mountain_peak", 28, 28, 0, 0, 2.2, 2.2, 2.4, "#E2E8F0", "snow", 3);
+    add("tree_pine", -18, -12, 0, 0, 1.2, 1.2, 1.3, "#1B4332", "grass", 6);
+    add("campfire", 0, 10, 0, 0, 1.1, 1.1, 1.1, "#FF6B00", "neon");
+    add("iceberg", 22, -16, 0, 30, 1.5, 1.5, 1.5, "#BAE6FD", "crystal", 2);
+  } else if (has("volcano", "lava", "hell", "inferno")) {
+    add("volcano", 0, 28, 0, 0, 2.4, 2.4, 2.6, "#3F3F46", "stone");
+    add("crystal_light", 14, 10, 0, 0, 1.4, 1.4, 1.8, "#F97316", "lava", 5);
+    add("ruins", -14, 12, 0, 45, 1.3, 1.3, 1.3, "#27272A", "dark_marble", 3);
+    add("bridge", 0, 12, 1, 90, 1.3, 1.3, 1.0, "#52525B", "stone");
+    add("boulder", -18, -12, 0, 0, 1.6, 1.6, 1.4, "#18181B", "stone", 5);
+  } else {
+    // Rich scenic village / adventure world matching general prompts
+    add("house", 14, 12, 0, 210, 1.1, 1.1, 1.1, "#E2D1B3", "wood", 3);
+    add("tower", -16, 16, 0, 0, 1.2, 1.2, 1.3, "#94A3B8", "stone");
+    add("fountain", 0, 11, 0, 0, 1.1, 1.1, 1.1, "#E2E8F0", "marble");
+    add("tree_oak", -18, -10, 0, 0, 1.2, 1.2, 1.2, "#2D6A4F", "grass", 5);
+    add("campfire", 10, -10, 0, 0, 1.0, 1.0, 1.0, "#F97316", "neon");
+    add("bench", 5, 9, 0, 120, 1.0, 1.0, 1.0, "#92400E", "wood", 3);
+    add("lamp_post", -6, 9, 0, 0, 1.0, 1.0, 1.0, "#FEF08A", "neon", 4);
+    add("arch", 0, 22, 0, 0, 1.3, 1.3, 1.3, "#CBD5E1", "stone");
+  }
+
+  // Extra prompt-specific additions
+  if (has("cross", "church", "jesus")) add("cross", 0, 18, 0, 0, 1.5, 1.5, 1.6, "#F8FAFC", "marble");
+  if (has("waterfall")) add("waterfall", 24, 20, 0, 225, 1.6, 1.6, 1.6, "#38BDF8", "water");
+  if (has("lighthouse")) add("lighthouse", 24, -18, 0, 0, 1.4, 1.4, 1.5, "#F8FAFC", "concrete");
+  if (has("mushroom", "fairy", "magic")) add("mushroom", -10, -12, 0, 0, 1.4, 1.4, 1.4, "#EF4444", "fabric", 5);
+  if (has("ramp", "jump", "skate", "stunt")) {
+    add("ramp", 10, 0, 0, 0, 1.4, 1.4, 1.4, "#F59E0B", "concrete", 3);
+    add("jump_pad", -10, 0, 0, 0, 1.2, 1.2, 1.0, "#22C55E", "neon", 2);
+  }
+  if (has("farm", "barn", "windmill")) {
+    add("barn", 16, 14, 0, 180, 1.3, 1.3, 1.3, "#B91C1C", "wood");
+    add("windmill", -16, 14, 0, 45, 1.3, 1.3, 1.3, "#E5E7EB", "wood");
+  }
+
+  const cleanTitle = optionalTitle || sanitizeStr(prompt.split(/[,.!?]/)[0], 36) || "AI World";
+  return normalizePlan({ title: cleanTitle, biome, terrain, water, timeOfDay, weather, gameMode, treeDensity, vehicles, objects }, cleanTitle);
+}
+
+module.exports = { handleMapGenRequest, callLlmForMap, normalizePlan, buildSmartComposerPlan };

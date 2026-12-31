@@ -4,6 +4,7 @@ const crypto = require("crypto");
 const { WebSocketServer } = require("ws");
 const { initStore, handleMapsRequest } = require("./maps_api");
 const { initOwnerStore, handleOwnerRequest } = require("./owner_api");
+const { handleMapGenRequest } = require("./mapgen_api");
 initStore();
 initOwnerStore();
 
@@ -78,12 +79,13 @@ function leaveCurrentRoom(client) {
 const server = http.createServer(async (req, res) => {
   if (await handleOwnerRequest(req, res)) return;
   if (await handleMapsRequest(req, res)) return;
+  if (await handleMapGenRequest(req, res)) return;
   res.setHeader("Access-Control-Allow-Origin", "*");
   if (req.url === "/healthz" || req.url === "/") {
     let totalPlayers = 0;
     for (const r of rooms.values()) totalPlayers += r.clients.size;
     res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ok: true, service: "the-oasis-relay", voice: true, aiMapsApi: true, ownerApi: true, rooms: rooms.size, players: totalPlayers }));
+    res.end(JSON.stringify({ ok: true, service: "the-oasis-relay", voice: true, aiMapsApi: true, aiMapGen: true, ownerApi: true, rooms: rooms.size, players: totalPlayers }));
     return;
   }
   if (req.url === "/rooms") {

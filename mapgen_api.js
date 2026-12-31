@@ -1,4 +1,5 @@
-// The OASIS VR - AI Prompt-to-Map Generator Endpoint (POST /mapgen)
+// The OASIS VR - AI Prompt-to-Map Generator Endpoint (POST /mapgen) v2 (Multi-level Obby + 70+ Catalog)
+const crypto = require("crypto");
 const { checkContentFilter } = require("./maps_api");
 
 const ALLOWED_BIOMES = new Set(["grass", "snow", "desert", "island", "lava", "city", "space", "forest"]);
@@ -27,6 +28,9 @@ const ALLOWED_TYPES = new Set([
   "table", "chair", "bench", "crate", "barrel", "fence", "wall", "pillar", "statue", "cross",
   "sign", "flag", "campfire", "torch", "lamp_post", "neon_ring", "portal_ring", "ramp",
   "jump_pad", "platform", "stairs", "goal_post", "target", "spaceship_pad",
+  // Obby interactive pieces
+  "obby_start", "obby_checkpoint", "obby_finish", "kill_brick", "lava_brick",
+  "moving_platform", "spinning_platform", "narrow_beam", "obby_tower", "obby_stairs", "bounce_pad",
   // Vehicles (static prop)
   "car_prop", "boat_prop", "plane_prop", "rocket",
   // Lights
@@ -40,10 +44,7 @@ const rateBuckets = new Map();
 function checkRateLimit(ip) {
   const now = Date.now();
   let b = rateBuckets.get(ip);
-  if (!b) {
-    b = { min: [], hr: [] };
-    rateBuckets.set(ip, b);
-  }
+  if (!b) { b = { min: [], hr: [] }; rateBuckets.set(ip, b); }
   b.min = b.min.filter((t) => now - t < 60_000);
   b.hr = b.hr.filter((t) => now - t < 3_600_000);
   if (b.min.length >= 12) return { ok: false, retryAfter: 10 };
@@ -74,11 +75,7 @@ function readBody(req, maxBytes = 8192) {
     let bytes = 0;
     req.on("data", (chunk) => {
       bytes += chunk.length;
-      if (bytes > maxBytes) {
-        reject(new Error("body_too_large"));
-        req.destroy();
-        return;
-      }
+      if (bytes > maxBytes) { reject(new Error("body_too_large")); req.destroy(); return; }
       data += chunk.toString("utf8");
     });
     req.on("end", () => resolve(data));
@@ -105,6 +102,27 @@ function sanitizeStr(s, maxLen = 48) {
   return s.replace(/[\r\n\t]/g, " ").trim().slice(0, maxLen);
 }
 
+function makeRng(seed) {
+  let s = (seed >>> 0) || 1337;
+  return () => {
+    s = (Math.imul(1664525, s) + 1013904223) >>> 0;
+    return s / 4294967296;
+  };
+}
+
+function parseObbyCounts(prompt) {
+  const p = String(prompt || "").toLowerCase();
+  let levels = 1;
+  let stages = 14;
+  const lvlMatch = p.match(/(\d+)\s*(?:levels?|courses?|tracks?|lanes?|worlds?)/);
+  if (lvlMatch) levels = Math.max(1, Math.min(6, parseInt(lvlMatch[1], 10) || 1));
+  const stgMatch = p.match(/(\d+)\s*(?:stages?|obstacles?|jumps?|parts?|checkpoints?|rooms?)/);
+  if (stgMatch) stages = Math.max(4, Math.min(100, parseInt(stgMatch[1], 10) || 14));
+  else if (p.includes("mega") || p.includes("huge") || p.includes("long") || p.includes("giant")) stages = 30;
+  else if (p.includes("short") || p.includes("tiny")) stages = 8;
+  return { levels, stages };
+}
+
 const SYSTEM_PROMPT = `You are an expert 3D VR level designer for The OASIS VR (Meta Quest 3).
 Given a player's map prompt, return ONLY a single valid JSON object describing a rich, recognizable, playable 3D map.
 No markdown, no commentary, ONLY JSON.
@@ -119,19 +137,21 @@ Schema:
   "weather": "clear|rain|snow|fog",
   "gameMode": "explore|pvp|obby|race",
   "treeDensity": 0.0 to 1.0,
+  "levelCount": 1 to 6,
+  "stageCount": 0 to 100,
   "vehicles": [
     { "kind": "car|racecar|truck|boat|helicopter|plane|jet|spaceship", "color": "#RRGGBB", "count": 1 }
   ],
   "objects": [
     {
       "type": "<from allowed catalog>",
-      "x": -40 to 40 (meters from center),
-      "y": -40 to 40 (meters from center),
-      "z": 0 to 20 (meters above ground),
+      "x": -145 to 145 (meters),
+      "y": -145 to 145 (meters),
+      "z": 0 to 70 (meters),
       "yaw": 0 to 360 (degrees),
-      "sx": 0.5 to 6.0,
-      "sy": 0.5 to 6.0,
-      "sz": 0.5 to 6.0,
+      "sx": 0.4 to 6.0,
+      "sy": 0.4 to 6.0,
+      "sz": 0.4 to 6.0,
       "color": "#RRGGBB",
       "material": "stone|wood|brick|concrete|glass|metal|gold|snow|sand|grass|lava|crystal|scifi|water|neon|marble|dark_marble|asphalt|fabric",
       "count": 1 to 6
@@ -144,52 +164,46 @@ Buildings: house, cabin, skyscraper, tower, castle, pyramid, temple, barn, shop,
 Nature/Terrain: mountain_peak, rock, boulder, crystal, tree_pine, tree_oak, tree_palm, cactus, bush, mushroom, volcano, island_mound, iceberg, waterfall
 Water: pond, pool, fountain
 Props/Interiors: table, chair, bench, crate, barrel, fence, wall, pillar, statue, cross, sign, flag, campfire, torch, lamp_post, neon_ring, portal_ring, ramp, jump_pad, platform, stairs, goal_post, target, spaceship_pad
+Obby Pieces: obby_start, obby_checkpoint, obby_finish, kill_brick, lava_brick, moving_platform, spinning_platform, narrow_beam, obby_tower, obby_stairs, bounce_pad
 Vehicles (static props): car_prop, boat_prop, plane_prop, rocket
 Lights: street_light, beacon, crystal_light
 Primitives: box, cylinder, sphere, cone, torus, wedge
 
 Design rules:
-1. Generate 16 to 38 well-composed objects that truly match the prompt's theme, layout, and mood.
-2. Keep spawn center (x between -4 and 4, y between -4 and 4) clear of solid structures so the player spawns cleanly.
-3. Arrange landmarks, paths, clusters, and focal points thoughtfully (e.g., village around a fountain, stadium with goal_posts and benches, space station with domes, rockets, neon_rings, spaceship_pads).
-4. Include drivable vehicles in "vehicles" (0 to 3 entries) whenever the prompt mentions or fits cars, boats, planes, jets, helicopters, trucks, or spaceships.
-5. Keep content family-friendly and safe for all players.`;
+1. Keep spawn center (x between -4 and 4, y between -4 and 4, z < 3) clear of solid obstacles.
+2. FOR OBBY / PARKOUR / OBSTACLE COURSE PROMPTS:
+   - Set gameMode="obby". Honor any numbers in the prompt for levels (e.g. "3 levels") and stages (e.g. "40 stages").
+   - Separate multiple levels cleanly in space (e.g., different Y lanes spaced 16-20m apart), each with its OWN color theme/material!
+   - Every level MUST have an obby_start pad, varied escalating stages (gaps, moving_platform, spinning_platform, narrow_beam, kill_brick/lava_brick hurdles, obby_stairs, obby_tower, bounce_pad), obby_checkpoint pads, and an obby_finish pad at the end.
+   - Keep jump gaps playable in VR (3.0 to 5.5m horizontal, 0.5 to 2.2m vertical step).
+3. For non-obby prompts, generate 16 to 38 well-composed themed objects plus drivable vehicles when appropriate.
+4. Keep content family-friendly.`;
 
 function extractJsonObject(rawText) {
   if (typeof rawText !== "string") return null;
   const trimmed = rawText.trim();
-  try {
-    return JSON.parse(trimmed);
-  } catch {}
+  try { return JSON.parse(trimmed); } catch {}
   const start = trimmed.indexOf("{");
   const end = trimmed.lastIndexOf("}");
   if (start >= 0 && end > start) {
-    try {
-      return JSON.parse(trimmed.slice(start, end + 1));
-    } catch {}
+    try { return JSON.parse(trimmed.slice(start, end + 1)); } catch {}
   }
   return null;
 }
 
-function normalizePlan(raw, fallbackTitle) {
+function normalizePlan(raw, fallbackTitle, extraMeta = {}) {
   if (!raw || typeof raw !== "object") return null;
 
   const titleRaw = sanitizeStr(raw.title || fallbackTitle || "AI World", 40);
   const titleFilter = checkContentFilter(titleRaw);
   const title = titleFilter.ok && titleRaw ? titleRaw : "AI World";
 
-  const biome = ALLOWED_BIOMES.has(String(raw.biome || "").toLowerCase())
-    ? String(raw.biome).toLowerCase() : "grass";
-  const terrain = ALLOWED_TERRAINS.has(String(raw.terrain || "").toLowerCase())
-    ? String(raw.terrain).toLowerCase() : "hills";
-  const water = ALLOWED_WATERS.has(String(raw.water || "").toLowerCase())
-    ? String(raw.water).toLowerCase() : "none";
-  const timeOfDay = ALLOWED_TIMES.has(String(raw.timeOfDay || "").toLowerCase())
-    ? String(raw.timeOfDay).toLowerCase() : "day";
-  const weather = ALLOWED_WEATHERS.has(String(raw.weather || "").toLowerCase())
-    ? String(raw.weather).toLowerCase() : "clear";
-  const gameMode = ALLOWED_MODES.has(String(raw.gameMode || "").toLowerCase())
-    ? String(raw.gameMode).toLowerCase() : "explore";
+  const biome = ALLOWED_BIOMES.has(String(raw.biome || "").toLowerCase()) ? String(raw.biome).toLowerCase() : "grass";
+  const terrain = ALLOWED_TERRAINS.has(String(raw.terrain || "").toLowerCase()) ? String(raw.terrain).toLowerCase() : "hills";
+  const water = ALLOWED_WATERS.has(String(raw.water || "").toLowerCase()) ? String(raw.water).toLowerCase() : "none";
+  const timeOfDay = ALLOWED_TIMES.has(String(raw.timeOfDay || "").toLowerCase()) ? String(raw.timeOfDay).toLowerCase() : "day";
+  const weather = ALLOWED_WEATHERS.has(String(raw.weather || "").toLowerCase()) ? String(raw.weather).toLowerCase() : "clear";
+  const gameMode = ALLOWED_MODES.has(String(raw.gameMode || "").toLowerCase()) ? String(raw.gameMode).toLowerCase() : "explore";
   const treeDensity = clampNum(raw.treeDensity, 0, 1, 0.35);
 
   const vehicles = [];
@@ -198,22 +212,27 @@ function normalizePlan(raw, fallbackTitle) {
       if (!v || typeof v !== "object") continue;
       const kind = String(v.kind || "").toLowerCase();
       if (!ALLOWED_VEHICLES.has(kind)) continue;
-      vehicles.push({
-        kind,
-        color: sanitizeHexColor(v.color, "#E02420"),
-        count: Math.round(clampNum(v.count, 1, 3, 1))
-      });
+      vehicles.push({ kind, color: sanitizeHexColor(v.color, "#E02420"), count: Math.round(clampNum(v.count, 1, 3, 1)) });
     }
   }
 
   const objects = [];
+  const maxObjs = gameMode === "obby" ? 240 : 60;
   if (Array.isArray(raw.objects)) {
-    for (const o of raw.objects.slice(0, 48)) {
+    for (const o of raw.objects.slice(0, maxObjs)) {
       if (!o || typeof o !== "object") continue;
       let type = String(o.type || "").toLowerCase().trim().replace(/\s+/g, "_");
       if (!ALLOWED_TYPES.has(type)) {
-        // Map common synonyms so great LLM ideas aren't dropped
-        if (type.includes("tree") || type.includes("pine")) type = "tree_pine";
+        if (type.includes("checkpoint")) type = "obby_checkpoint";
+        else if (type.includes("finish") || type.includes("goal")) type = "obby_finish";
+        else if (type.includes("start")) type = "obby_start";
+        else if (type.includes("kill") || type.includes("lava") || type.includes("hazard")) type = "kill_brick";
+        else if (type.includes("spin") || type.includes("rotat")) type = "spinning_platform";
+        else if (type.includes("mov")) type = "moving_platform";
+        else if (type.includes("beam") || type.includes("tightrope")) type = "narrow_beam";
+        else if (type.includes("bounce") || type.includes("trampoline")) type = "bounce_pad";
+        else if (type.includes("stair")) type = "obby_stairs";
+        else if (type.includes("tree") || type.includes("pine")) type = "tree_pine";
         else if (type.includes("palm")) type = "tree_palm";
         else if (type.includes("house") || type.includes("cottage") || type.includes("hut")) type = "house";
         else if (type.includes("tower") || type.includes("spire")) type = "tower";
@@ -223,19 +242,17 @@ function normalizePlan(raw, fallbackTitle) {
         else if (type.includes("car") || type.includes("vehicle")) type = "car_prop";
         else if (type.includes("ship") || type.includes("boat")) type = "boat_prop";
         else if (type.includes("rock") || type.includes("stone") || type.includes("cliff")) type = "boulder";
-        else type = "box";
+        else type = "platform";
       }
-      let x = clampNum(o.x, -45, 45, 10);
-      let y = clampNum(o.y, -45, 45, 0);
-      const z = clampNum(o.z, 0, 22, 0);
-      // Keep spawn area (radius 4m) clear
-      if (Math.hypot(x, y) < 4.2 && z < 3.0) {
+      let x = clampNum(o.x, -150, 150, 10);
+      let y = clampNum(o.y, -150, 150, 0);
+      const z = clampNum(o.z, -5, 75, 0);
+      if (gameMode !== "obby" && Math.hypot(x, y) < 4.2 && z < 3.0) {
         const ang = Math.atan2(y || 0.1, x || 1);
         x = Math.cos(ang) * 6.0;
         y = Math.sin(ang) * 6.0;
       }
-      const mat = ALLOWED_MATERIALS.has(String(o.material || "").toLowerCase())
-        ? String(o.material).toLowerCase() : "stone";
+      const mat = ALLOWED_MATERIALS.has(String(o.material || "").toLowerCase()) ? String(o.material).toLowerCase() : "stone";
       objects.push({
         type,
         x: Math.round(x * 10) / 10,
@@ -253,170 +270,153 @@ function normalizePlan(raw, fallbackTitle) {
   }
 
   if (objects.length === 0) return null;
-  return { title, biome, terrain, water, timeOfDay, weather, gameMode, treeDensity, vehicles, objects };
+  const plan = { title, biome, terrain, water, timeOfDay, weather, gameMode, treeDensity, vehicles, objects };
+  if (extraMeta.levelCount || raw.levelCount) plan.levelCount = Math.round(clampNum(extraMeta.levelCount || raw.levelCount, 1, 6, 1));
+  if (extraMeta.stageCount || raw.stageCount) plan.stageCount = Math.round(clampNum(extraMeta.stageCount || raw.stageCount, 1, 100, objects.length));
+  if (extraMeta.seed) plan.seed = extraMeta.seed;
+  return plan;
 }
 
-function getConfiguredProviders() {
-  const providers = [];
-  if (process.env.LLM_API_URL && process.env.LLM_API_KEY) {
-    providers.push({ name: "custom", url: process.env.LLM_API_URL, key: process.env.LLM_API_KEY, model: process.env.LLM_MODEL || "gpt-4o-mini" });
-  }
-  if (process.env.OPENAI_API_KEY) {
-    providers.push({ name: "openai", url: "https://api.openai.com/v1/chat/completions", key: process.env.OPENAI_API_KEY, model: process.env.LLM_MODEL || "gpt-4o-mini" });
-  }
-  if (process.env.XAI_API_KEY) {
-    providers.push({ name: "xai", url: "https://api.x.ai/v1/chat/completions", key: process.env.XAI_API_KEY, model: process.env.LLM_MODEL || "grok-3-mini" });
-  }
-  if (process.env.GROQ_API_KEY) {
-    providers.push({ name: "groq", url: "https://api.groq.com/openai/v1/chat/completions", key: process.env.GROQ_API_KEY, model: process.env.LLM_MODEL || "llama-3.3-70b-versatile" });
-  }
-  if (process.env.OPENROUTER_API_KEY) {
-    providers.push({ name: "openrouter", url: "https://openrouter.ai/api/v1/chat/completions", key: process.env.OPENROUTER_API_KEY, model: process.env.LLM_MODEL || "openai/gpt-4o-mini" });
-  }
-  if (process.env.GITHUB_MODELS_TOKEN) {
-    providers.push({ name: "github-models", url: "https://models.inference.ai.azure.com/chat/completions", key: process.env.GITHUB_MODELS_TOKEN, model: process.env.LLM_MODEL || "gpt-4o-mini" });
-  }
-  // Free public OpenAI-compatible fallback
-  providers.push({ name: "pollinations", url: "https://text.pollinations.ai/openai", key: "", model: "openai" });
-  return providers;
-}
+const OBBY_THEMES = [
+  { name: "Neon Cyber", primary: "#00E5FF", accent: "#FF2BD6", hazard: "#FF1E42", mat: "scifi", finish: "#00FFAA" },
+  { name: "Lava Foundry", primary: "#F97316", accent: "#FACC15", hazard: "#FF2200", mat: "stone", finish: "#FDE047" },
+  { name: "Ice Glacier", primary: "#38BDF8", accent: "#E0F2FE", hazard: "#EF4444", mat: "snow", finish: "#7DD3FC" },
+  { name: "Emerald Jungle", primary: "#22C55E", accent: "#A3E635", hazard: "#DC2626", mat: "wood", finish: "#4ADE80" },
+  { name: "Gold Temple", primary: "#EAB308", accent: "#FDE68A", hazard: "#B91C1C", mat: "gold", finish: "#FEF08A" },
+  { name: "Candy Sky", primary: "#EC4899", accent: "#A855F7", hazard: "#FF0055", mat: "marble", finish: "#F472B6" }
+];
 
-async function callLlmForMap(prompt, optionalTitle) {
-  const userMsg = optionalTitle
-    ? `Map title hint: "${optionalTitle}". Build this VR world: ${prompt}`
-    : `Build this VR world: ${prompt}`;
+function buildObbyComposerPlan(prompt, optionalTitle, seed) {
+  const p = String(prompt || "").toLowerCase();
+  const has = (...words) => words.some((w) => p.includes(w));
+  const { levels, stages } = parseObbyCounts(prompt);
+  const rng = makeRng(seed);
 
-  const providers = getConfiguredProviders();
-  let lastErr = null;
-  for (const prov of providers) {
-    const headers = { "Content-Type": "application/json" };
-    if (prov.key) headers["Authorization"] = `Bearer ${prov.key}`;
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 11000);
-    try {
-      const resp = await fetch(prov.url, {
-        method: "POST",
-        headers,
-        signal: controller.signal,
-        body: JSON.stringify({
-          model: prov.model,
-          temperature: 0.7,
-          max_tokens: 2200,
-          response_format: { type: "json_object" },
-          messages: [
-            { role: "system", content: SYSTEM_PROMPT },
-            { role: "user", content: userMsg }
-          ]
-        })
-      });
-      if (!resp.ok) {
-        const errTxt = await resp.text().catch(() => "");
-        throw new Error(`${prov.name}_http_${resp.status}: ${errTxt.slice(0, 140)}`);
+  let biome = "space", terrain = "flat", water = "none", timeOfDay = "day", weather = "clear";
+  if (has("lava", "volcano", "hell", "fire")) { biome = "lava"; water = "lava_sea"; timeOfDay = "sunset"; }
+  else if (has("snow", "ice", "winter", "arctic")) { biome = "snow"; weather = "snow"; }
+  else if (has("desert", "sand", "egypt")) { biome = "desert"; }
+  else if (has("island", "ocean", "beach", "water")) { biome = "island"; water = "ocean"; }
+  else if (has("city", "cyber", "neon")) { biome = "city"; timeOfDay = "night"; }
+  else if (has("forest", "jungle")) { biome = "forest"; }
+  if (has("night", "dark", "neon", "space")) timeOfDay = "night";
+  else if (has("sunset")) timeOfDay = "sunset";
+
+  const isHard = has("hard", "insane", "extreme", "impossible", "mega", "pro");
+  const isEasy = has("easy", "chill", "beginner");
+  const diffScale = isHard ? 1.25 : (isEasy ? 0.85 : 1.0);
+
+  // Distribute stages evenly across levels while staying within the 240-object budget
+  const stagesPerLevel = Math.max(4, Math.ceil(stages / levels));
+  const objects = [];
+  const add = (type, x, y, z, yaw, sx, sy, sz, color, material) => {
+    objects.push({ type, x, y, z, yaw, sx, sy, sz, color, material, count: 1 });
+  };
+
+  // Pick unique starting theme offset from seed so every obby looks fresh
+  const themeOffset = Math.floor(rng() * OBBY_THEMES.length);
+  const laneSpacingY = 18.0;
+
+  // Obstacle variety pool
+  const stageKinds = [
+    "jump_gap", "moving", "spinning", "kill_hurdle", "narrow_beam",
+    "stairs", "tower", "bounce", "lava_zigzag", "double_jump"
+  ];
+
+  // Decide checkpoint cadence so every stage gets a checkpoint when budget allows, otherwise every 2 stages
+  const estObjsPerStage = 2.3;
+  const checkpointEvery = (levels * stagesPerLevel * estObjsPerStage + levels * 2 <= 235) ? 1 : 2;
+
+  for (let lvl = 0; lvl < levels; lvl++) {
+    const theme = OBBY_THEMES[(themeOffset + lvl) % OBBY_THEMES.length];
+    const baseY = (lvl - (levels - 1) / 2) * laneSpacingY;
+    let curX = 6.0;
+    let curY = baseY;
+    let curZ = 0.2;
+
+    // Level Start Pad
+    add("obby_start", curX, curY, curZ, 0, 1.4, 1.4, 1.0, theme.primary, theme.mat);
+    curX += 4.5;
+
+    for (let st = 0; st < stagesPerLevel; st++) {
+      if (objects.length >= 235) break;
+      const progress = st / Math.max(1, stagesPerLevel - 1);
+      const gap = (3.1 + progress * 1.6) * diffScale + rng() * 0.5;
+      const kind = stageKinds[Math.floor(rng() * stageKinds.length)];
+      const lateral = (rng() - 0.5) * (2.6 + progress * 2.2);
+      const col = (st % 2 === 0) ? theme.primary : theme.accent;
+
+      if (kind === "moving") {
+        add("moving_platform", curX, curY + lateral * 0.5, curZ, 0, 1.15, 1.15, 1.0, col, theme.mat);
+        curX += gap + 1.0;
+      } else if (kind === "spinning") {
+        add("spinning_platform", curX, curY, curZ, Math.round(rng() * 180), 1.35, 1.35, 1.0, col, theme.mat);
+        curX += gap + 1.3;
+      } else if (kind === "kill_hurdle" || kind === "lava_zigzag") {
+        add("platform", curX, curY, curZ, 0, 1.4, 1.2, 1.0, col, theme.mat);
+        if (objects.length < 234) {
+          add(kind === "lava_zigzag" ? "lava_brick" : "kill_brick", curX, curY, curZ + 0.45, 0, 0.35, 1.25, 0.45, theme.hazard, "lava");
+        }
+        curX += gap + 0.9;
+      } else if (kind === "narrow_beam") {
+        add("narrow_beam", curX + 1.2, curY, curZ, 0, 1.5, 0.65, 0.9, col, theme.mat);
+        curX += gap + 2.4;
+      } else if (kind === "stairs") {
+        add("obby_stairs", curX, curY, curZ, 0, 1.1, 1.1, 1.1, col, theme.mat);
+        curX += gap + 1.8;
+        curZ = Math.min(55, curZ + 1.6);
+      } else if (kind === "tower") {
+        add("obby_tower", curX, curY, curZ, Math.round(rng() * 90), 1.1, 1.1, 1.15, col, theme.mat);
+        curX += gap + 2.0;
+        curZ = Math.min(55, curZ + 2.0);
+      } else if (kind === "bounce") {
+        add("bounce_pad", curX, curY, curZ, 0, 1.1, 1.1, 1.0, "#22FF88", "neon");
+        curX += gap + 1.5;
+        curZ = Math.min(55, curZ + 2.2);
+      } else {
+        // Classic elevated jump platform
+        const stepZ = (rng() > 0.35) ? (0.4 + rng() * 0.8) : -0.3;
+        curZ = Math.max(0.2, Math.min(55, curZ + stepZ));
+        add("platform", curX, curY + lateral * 0.6, curZ, Math.round(rng() * 45), 1.05 - progress * 0.2, 1.05 - progress * 0.2, 1.0, col, theme.mat);
+        curX += gap;
       }
-      const data = await resp.json();
-      const content = data?.choices?.[0]?.message?.content || "";
-      const parsed = extractJsonObject(content);
-      const plan = normalizePlan(parsed, optionalTitle);
-      if (!plan) throw new Error(`${prov.name}_invalid_plan_json`);
-      return { plan, model: data?.model || prov.model, source: "ai" };
-    } catch (e) {
-      lastErr = e;
-      console.error("[mapgen] provider failed:", prov.name, e.message);
-    } finally {
-      clearTimeout(timer);
+
+      // Checkpoint pad
+      if ((st + 1) % checkpointEvery === 0 && st < stagesPerLevel - 1 && objects.length < 234) {
+        add("obby_checkpoint", curX, curY, curZ, 0, 1.1, 1.1, 1.0, theme.accent, "neon");
+        curX += 3.6;
+      }
     }
+
+    // Level Finish Pad
+    add("obby_finish", curX + 1.0, curY, curZ, 0, 1.5, 1.5, 1.2, theme.finish, "gold");
   }
-  // Never fail the player if free public LLMs hit shared IP quota: use rich compositional planner
-  const fallbackPlan = buildSmartComposerPlan(prompt, optionalTitle);
-  if (fallbackPlan) {
-    return { plan: fallbackPlan, model: "oasis-smart-composer-v1", source: "smart_composer", llmWarning: lastErr?.message || "" };
-  }
-  throw lastErr || new Error("ai_unavailable");
+
+  const cleanTitle = optionalTitle || sanitizeStr(`${levels}L ${stages}S Obby`, 36);
+  return normalizePlan(
+    { title: cleanTitle, biome, terrain, water, timeOfDay, weather, gameMode: "obby", treeDensity: 0.0, vehicles: [], objects },
+    cleanTitle,
+    { levelCount: levels, stageCount: stages, seed }
+  );
 }
-
-async function handleMapGenRequest(req, res) {
-  const urlObj = new URL(req.url, "http://localhost");
-  const path = urlObj.pathname;
-  if (path !== "/mapgen" && path !== "/api/mapgen") return false;
-
-  if (req.method === "OPTIONS") {
-    sendJson(res, 200, { ok: true });
-    return true;
-  }
-
-  if (req.method !== "POST") {
-    sendJson(res, 405, { ok: false, error: "method_not_allowed" });
-    return true;
-  }
-
-  const ip = String(req.headers["x-forwarded-for"] || req.socket?.remoteAddress || "unknown").split(",")[0].trim();
-  const rl = checkRateLimit(ip);
-  if (!rl.ok) {
-    res.setHeader("Retry-After", String(rl.retryAfter));
-    sendJson(res, 429, { ok: false, error: "rate_limited", message: "Too many map generations. Please wait a few seconds." });
-    return true;
-  }
-
-  let body;
-  try {
-    const raw = await readBody(req, 8192);
-    body = JSON.parse(raw || "{}");
-  } catch (e) {
-    sendJson(res, 400, { ok: false, error: "invalid_json" });
-    return true;
-  }
-
-  const prompt = sanitizeStr(body.prompt || "", 400);
-  const title = sanitizeStr(body.title || "", 60);
-  if (!prompt || prompt.length < 2) {
-    sendJson(res, 400, { ok: false, error: "prompt_required", message: "Please enter a map prompt." });
-    return true;
-  }
-
-  const filterPrompt = checkContentFilter(prompt);
-  if (!filterPrompt.ok) {
-    sendJson(res, 400, { ok: false, error: "content_blocked", category: filterPrompt.category, message: filterPrompt.reason });
-    return true;
-  }
-  if (title) {
-    const filterTitle = checkContentFilter(title);
-    if (!filterTitle.ok) {
-      sendJson(res, 400, { ok: false, error: "content_blocked", category: filterTitle.category, message: filterTitle.reason });
-      return true;
-    }
-  }
-
-  try {
-    const { plan, model, source } = await callLlmForMap(prompt, title);
-    sendJson(res, 200, { ok: true, source: source || "ai", model, plan });
-  } catch (e) {
-    console.error("[mapgen] LLM error:", e.message);
-    sendJson(res, 502, { ok: false, error: "ai_unavailable", message: "AI generator temporarily unavailable; use offline fallback." });
-  }
-  return true;
-}
-
 
 function buildSmartComposerPlan(prompt, optionalTitle) {
   const p = String(prompt || "").toLowerCase();
   const has = (...words) => words.some((w) => p.includes(w));
+  const seed = (Date.now() ^ crypto.randomInt(1, 0x7fffffff)) >>> 0;
+
+  if (has("obby", "parkour", "obstacle", "stage", "stages", "checkpoint", "kill brick", "killbrick")) {
+    return buildObbyComposerPlan(prompt, optionalTitle, seed);
+  }
 
   let biome = "grass", terrain = "hills", water = "none", timeOfDay = "day", weather = "clear", gameMode = "explore", treeDensity = 0.35;
-  if (has("space", "moon", "mars", "planet", "galaxy", "alien", "sci-fi", "scifi", "station", "astronaut")) {
-    biome = "space"; terrain = "flat"; timeOfDay = "night"; treeDensity = 0.0;
-  } else if (has("desert", "egypt", "pyramid", "sphinx", "sahara", "dune", "cactus", "western", "cowboy")) {
-    biome = "desert"; terrain = "hills"; treeDensity = 0.05;
-  } else if (has("snow", "ice", "arctic", "winter", "glacier", "igloo", "santa", "christmas", "blizzard")) {
-    biome = "snow"; terrain = "mountains"; weather = "snow"; treeDensity = 0.35;
-  } else if (has("lava", "volcano", "hell", "magma", "inferno", "fire", "nether")) {
-    biome = "lava"; terrain = "mountains"; water = "lava_sea"; timeOfDay = "sunset"; treeDensity = 0.0;
-  } else if (has("island", "beach", "tropical", "pirate", "ocean", "resort", "tropical", "hawaii", "palm")) {
-    biome = "island"; terrain = "hills"; water = "ocean"; treeDensity = 0.45;
-  } else if (has("city", "cyberpunk", "downtown", "tokyo", "new york", "neon", "street", "urban", "airport")) {
-    biome = "city"; terrain = "flat"; treeDensity = 0.1;
-  } else if (has("forest", "woods", "jungle", "camp", "cabin", "nature", "pine")) {
-    biome = "forest"; terrain = "hills"; treeDensity = 0.75;
-  }
+  if (has("space", "moon", "mars", "planet", "galaxy", "alien", "sci-fi", "scifi", "station", "astronaut")) { biome = "space"; terrain = "flat"; timeOfDay = "night"; treeDensity = 0.0; }
+  else if (has("desert", "egypt", "pyramid", "sphinx", "sahara", "dune", "cactus", "western", "cowboy")) { biome = "desert"; terrain = "hills"; treeDensity = 0.05; }
+  else if (has("snow", "ice", "arctic", "winter", "glacier", "igloo", "santa", "christmas", "blizzard")) { biome = "snow"; terrain = "mountains"; weather = "snow"; treeDensity = 0.35; }
+  else if (has("lava", "volcano", "hell", "magma", "inferno", "fire", "nether")) { biome = "lava"; terrain = "mountains"; water = "lava_sea"; timeOfDay = "sunset"; treeDensity = 0.0; }
+  else if (has("island", "beach", "tropical", "pirate", "ocean", "resort", "hawaii", "palm")) { biome = "island"; terrain = "hills"; water = "ocean"; treeDensity = 0.45; }
+  else if (has("city", "cyberpunk", "downtown", "tokyo", "new york", "neon", "street", "urban", "airport")) { biome = "city"; terrain = "flat"; treeDensity = 0.1; }
+  else if (has("forest", "woods", "jungle", "camp", "cabin", "nature", "pine")) { biome = "forest"; terrain = "hills"; treeDensity = 0.75; }
 
   if (has("night", "midnight", "dark", "cyberpunk", "neon", "spooky", "haunted")) timeOfDay = "night";
   else if (has("sunset", "dusk", "evening", "golden")) timeOfDay = "sunset";
@@ -424,8 +424,7 @@ function buildSmartComposerPlan(prompt, optionalTitle) {
   else if (has("fog", "mist", "spooky", "haunted")) weather = "fog";
   if (has("lake", "pond", "oasis")) water = "lake";
   else if (has("river", "waterfall")) water = "river";
-  if (has("obby", "parkour", "jump", "obstacle")) gameMode = "obby";
-  else if (has("race", "track", "speed", "racing", "drift")) gameMode = "race";
+  if (has("race", "track", "speed", "racing", "drift")) gameMode = "race";
   else if (has("pvp", "battle", "arena", "war", "fight", "shoot")) gameMode = "pvp";
 
   const vehicles = [];
@@ -469,13 +468,6 @@ function buildSmartComposerPlan(prompt, optionalTitle) {
     add("portal_ring", 0, 22, 1, 0, 1.8, 1.8, 1.8, "#22D3EE", "neon");
     add("boulder", 24, -6, 0, 0, 1.5, 1.5, 1.2, "#64748B", "stone", 5);
     add("beacon", 10, 8, 0, 0, 1.0, 1.0, 1.2, "#38BDF8", "neon", 4);
-  } else if (has("stadium", "soccer", "football", "arena", "sport")) {
-    add("stadium", 0, 18, 0, 0, 1.6, 1.6, 1.3, "#CBD5E1", "concrete");
-    add("goal_post", 0, 6, 0, 0, 1.1, 1.1, 1.1, "#FFFFFF", "metal");
-    add("goal_post", 0, 30, 0, 180, 1.1, 1.1, 1.1, "#FFFFFF", "metal");
-    add("bench", -12, 18, 0, 90, 1.2, 1.2, 1.2, "#B45309", "wood", 4);
-    add("street_light", 16, 10, 0, 0, 1.3, 1.3, 1.6, "#FEF08A", "neon", 4);
-    add("flag", 12, 6, 0, 0, 1.1, 1.1, 1.2, "#EF4444", "fabric", 4);
   } else if (has("castle", "medieval", "kingdom", "knight", "dragon", "fantasy")) {
     add("castle", 0, 22, 0, 180, 1.6, 1.6, 1.6, "#9CA3AF", "stone");
     add("house", -18, 6, 0, 45, 1.0, 1.0, 1.0, "#D6C3A5", "wood", 4);
@@ -484,34 +476,7 @@ function buildSmartComposerPlan(prompt, optionalTitle) {
     add("bridge", 16, 12, 0, 30, 1.2, 1.2, 1.2, "#8B7355", "stone");
     add("torch", -6, 14, 0, 0, 1.0, 1.0, 1.0, "#F97316", "neon", 4);
     add("tree_oak", -22, -14, 0, 0, 1.2, 1.2, 1.2, "#2E7D32", "grass", 5);
-  } else if (has("airport", "hangar", "runway", "airplane", "plane")) {
-    add("hangar", -18, 12, 0, 90, 1.5, 1.5, 1.4, "#94A3B8", "metal", 2);
-    add("tower", 18, 18, 0, 0, 1.2, 1.2, 1.4, "#E2E8F0", "concrete");
-    add("plane_prop", 12, -10, 0, 45, 1.2, 1.2, 1.2, "#F8FAFC", "metal", 2);
-    add("beacon", 8, 22, 0, 0, 1.0, 1.0, 1.2, "#EF4444", "neon", 4);
-    add("crate", -12, -10, 0, 0, 1.2, 1.2, 1.2, "#A16207", "wood", 4);
-  } else if (has("pagoda", "japan", "samurai", "ninja", "cherry", "temple")) {
-    add("pagoda", 0, 20, 0, 180, 1.5, 1.5, 1.5, "#B91C1C", "wood");
-    add("arch", 0, 9, 0, 0, 1.3, 1.3, 1.3, "#DC2626", "wood");
-    add("pond", 14, 12, 0, 0, 1.3, 1.3, 1.0, "#38BDF8", "water");
-    add("bridge", 14, 12, 0, 45, 1.0, 1.0, 1.0, "#991B1B", "wood");
-    add("tree_oak", -16, 12, 0, 0, 1.2, 1.2, 1.2, "#F472B6", "grass", 5);
-    add("lamp_post", -7, 10, 0, 0, 0.9, 0.9, 0.9, "#FDE68A", "neon", 4);
-  } else if (has("snow", "arctic", "igloo", "winter", "christmas")) {
-    add("igloo", 12, 12, 0, 220, 1.2, 1.2, 1.2, "#F1F5F9", "snow", 3);
-    add("cabin", -14, 14, 0, 45, 1.2, 1.2, 1.2, "#8B5A2B", "wood", 3);
-    add("mountain_peak", 28, 28, 0, 0, 2.2, 2.2, 2.4, "#E2E8F0", "snow", 3);
-    add("tree_pine", -18, -12, 0, 0, 1.2, 1.2, 1.3, "#1B4332", "grass", 6);
-    add("campfire", 0, 10, 0, 0, 1.1, 1.1, 1.1, "#FF6B00", "neon");
-    add("iceberg", 22, -16, 0, 30, 1.5, 1.5, 1.5, "#BAE6FD", "crystal", 2);
-  } else if (has("volcano", "lava", "hell", "inferno")) {
-    add("volcano", 0, 28, 0, 0, 2.4, 2.4, 2.6, "#3F3F46", "stone");
-    add("crystal_light", 14, 10, 0, 0, 1.4, 1.4, 1.8, "#F97316", "lava", 5);
-    add("ruins", -14, 12, 0, 45, 1.3, 1.3, 1.3, "#27272A", "dark_marble", 3);
-    add("bridge", 0, 12, 1, 90, 1.3, 1.3, 1.0, "#52525B", "stone");
-    add("boulder", -18, -12, 0, 0, 1.6, 1.6, 1.4, "#18181B", "stone", 5);
   } else {
-    // Rich scenic village / adventure world matching general prompts
     add("house", 14, 12, 0, 210, 1.1, 1.1, 1.1, "#E2D1B3", "wood", 3);
     add("tower", -16, 16, 0, 0, 1.2, 1.2, 1.3, "#94A3B8", "stone");
     add("fountain", 0, 11, 0, 0, 1.1, 1.1, 1.1, "#E2E8F0", "marble");
@@ -522,22 +487,140 @@ function buildSmartComposerPlan(prompt, optionalTitle) {
     add("arch", 0, 22, 0, 0, 1.3, 1.3, 1.3, "#CBD5E1", "stone");
   }
 
-  // Extra prompt-specific additions
-  if (has("cross", "church", "jesus")) add("cross", 0, 18, 0, 0, 1.5, 1.5, 1.6, "#F8FAFC", "marble");
-  if (has("waterfall")) add("waterfall", 24, 20, 0, 225, 1.6, 1.6, 1.6, "#38BDF8", "water");
-  if (has("lighthouse")) add("lighthouse", 24, -18, 0, 0, 1.4, 1.4, 1.5, "#F8FAFC", "concrete");
-  if (has("mushroom", "fairy", "magic")) add("mushroom", -10, -12, 0, 0, 1.4, 1.4, 1.4, "#EF4444", "fabric", 5);
-  if (has("ramp", "jump", "skate", "stunt")) {
-    add("ramp", 10, 0, 0, 0, 1.4, 1.4, 1.4, "#F59E0B", "concrete", 3);
-    add("jump_pad", -10, 0, 0, 0, 1.2, 1.2, 1.0, "#22C55E", "neon", 2);
-  }
-  if (has("farm", "barn", "windmill")) {
-    add("barn", 16, 14, 0, 180, 1.3, 1.3, 1.3, "#B91C1C", "wood");
-    add("windmill", -16, 14, 0, 45, 1.3, 1.3, 1.3, "#E5E7EB", "wood");
-  }
-
   const cleanTitle = optionalTitle || sanitizeStr(prompt.split(/[,.!?]/)[0], 36) || "AI World";
-  return normalizePlan({ title: cleanTitle, biome, terrain, water, timeOfDay, weather, gameMode, treeDensity, vehicles, objects }, cleanTitle);
+  return normalizePlan({ title: cleanTitle, biome, terrain, water, timeOfDay, weather, gameMode, treeDensity, vehicles, objects }, cleanTitle, { seed });
 }
 
-module.exports = { handleMapGenRequest, callLlmForMap, normalizePlan, buildSmartComposerPlan };
+function getConfiguredProviders() {
+  const providers = [];
+  if (process.env.LLM_API_URL && process.env.LLM_API_KEY) {
+    providers.push({ name: "custom", url: process.env.LLM_API_URL, key: process.env.LLM_API_KEY, model: process.env.LLM_MODEL || "gpt-4o-mini" });
+  }
+  if (process.env.OPENAI_API_KEY) {
+    providers.push({ name: "openai", url: "https://api.openai.com/v1/chat/completions", key: process.env.OPENAI_API_KEY, model: process.env.LLM_MODEL || "gpt-4o-mini" });
+  }
+  if (process.env.XAI_API_KEY) {
+    providers.push({ name: "xai", url: "https://api.x.ai/v1/chat/completions", key: process.env.XAI_API_KEY, model: process.env.LLM_MODEL || "grok-3-mini" });
+  }
+  if (process.env.GROQ_API_KEY) {
+    providers.push({ name: "groq", url: "https://api.groq.com/openai/v1/chat/completions", key: process.env.GROQ_API_KEY, model: process.env.LLM_MODEL || "llama-3.3-70b-versatile" });
+  }
+  if (process.env.OPENROUTER_API_KEY) {
+    providers.push({ name: "openrouter", url: "https://openrouter.ai/api/v1/chat/completions", key: process.env.OPENROUTER_API_KEY, model: process.env.LLM_MODEL || "openai/gpt-4o-mini" });
+  }
+  if (process.env.GITHUB_MODELS_TOKEN) {
+    providers.push({ name: "github-models", url: "https://models.inference.ai.azure.com/chat/completions", key: process.env.GITHUB_MODELS_TOKEN, model: process.env.LLM_MODEL || "gpt-4o-mini" });
+  }
+  providers.push({ name: "pollinations", url: "https://text.pollinations.ai/openai", key: "", model: "openai" });
+  return providers;
+}
+
+async function callLlmForMap(prompt, optionalTitle) {
+  const seed = (Date.now() ^ crypto.randomInt(1, 0x7fffffff)) >>> 0;
+  const userMsg = optionalTitle
+    ? `Seed ${seed}. Map title hint: "${optionalTitle}". Build this VR world: ${prompt}`
+    : `Seed ${seed}. Build this VR world: ${prompt}`;
+
+  const providers = getConfiguredProviders();
+  let lastErr = null;
+  for (const prov of providers) {
+    const headers = { "Content-Type": "application/json" };
+    if (prov.key) headers["Authorization"] = `Bearer ${prov.key}`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 11000);
+    try {
+      const resp = await fetch(prov.url, {
+        method: "POST",
+        headers,
+        signal: controller.signal,
+        body: JSON.stringify({
+          model: prov.model,
+          temperature: 0.8,
+          max_tokens: 3200,
+          response_format: { type: "json_object" },
+          messages: [
+            { role: "system", content: SYSTEM_PROMPT },
+            { role: "user", content: userMsg }
+          ]
+        })
+      });
+      if (!resp.ok) {
+        const errTxt = await resp.text().catch(() => "");
+        throw new Error(`${prov.name}_http_${resp.status}: ${errTxt.slice(0, 140)}`);
+      }
+      const data = await resp.json();
+      const content = data?.choices?.[0]?.message?.content || "";
+      const parsed = extractJsonObject(content);
+      const plan = normalizePlan(parsed, optionalTitle, { seed });
+      if (!plan) throw new Error(`${prov.name}_invalid_plan_json`);
+      return { plan, model: data?.model || prov.model, source: "ai" };
+    } catch (e) {
+      lastErr = e;
+      console.error("[mapgen] provider failed:", prov.name, e.message);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  const fallbackPlan = buildSmartComposerPlan(prompt, optionalTitle);
+  if (fallbackPlan) {
+    return { plan: fallbackPlan, model: "oasis-smart-composer-v2", source: "smart_composer", llmWarning: lastErr?.message || "" };
+  }
+  throw lastErr || new Error("ai_unavailable");
+}
+
+async function handleMapGenRequest(req, res) {
+  const urlObj = new URL(req.url, "http://localhost");
+  const path = urlObj.pathname;
+  if (path !== "/mapgen" && path !== "/api/mapgen") return false;
+
+  if (req.method === "OPTIONS") { sendJson(res, 200, { ok: true }); return true; }
+  if (req.method !== "POST") { sendJson(res, 405, { ok: false, error: "method_not_allowed" }); return true; }
+
+  const ip = String(req.headers["x-forwarded-for"] || req.socket?.remoteAddress || "unknown").split(",")[0].trim();
+  const rl = checkRateLimit(ip);
+  if (!rl.ok) {
+    res.setHeader("Retry-After", String(rl.retryAfter));
+    sendJson(res, 429, { ok: false, error: "rate_limited", message: "Too many map generations. Please wait a few seconds." });
+    return true;
+  }
+
+  let body;
+  try {
+    const raw = await readBody(req, 8192);
+    body = JSON.parse(raw || "{}");
+  } catch {
+    sendJson(res, 400, { ok: false, error: "invalid_json" });
+    return true;
+  }
+
+  const prompt = sanitizeStr(body.prompt || "", 400);
+  const title = sanitizeStr(body.title || "", 60);
+  if (!prompt || prompt.length < 2) {
+    sendJson(res, 400, { ok: false, error: "prompt_required", message: "Please enter a map prompt." });
+    return true;
+  }
+
+  const filterPrompt = checkContentFilter(prompt);
+  if (!filterPrompt.ok) {
+    sendJson(res, 400, { ok: false, error: "content_blocked", category: filterPrompt.category, message: filterPrompt.reason });
+    return true;
+  }
+  if (title) {
+    const filterTitle = checkContentFilter(title);
+    if (!filterTitle.ok) {
+      sendJson(res, 400, { ok: false, error: "content_blocked", category: filterTitle.category, message: filterTitle.reason });
+      return true;
+    }
+  }
+
+  try {
+    const { plan, model, source } = await callLlmForMap(prompt, title);
+    sendJson(res, 200, { ok: true, source: source || "ai", model, plan });
+  } catch (e) {
+    console.error("[mapgen] LLM error:", e.message);
+    sendJson(res, 502, { ok: false, error: "ai_unavailable", message: "AI generator temporarily unavailable; use offline fallback." });
+  }
+  return true;
+}
+
+module.exports = { handleMapGenRequest, callLlmForMap, normalizePlan, buildSmartComposerPlan, buildObbyComposerPlan };
